@@ -550,6 +550,7 @@ function renderRecords(s) {
       ${e.machine_name ? ` · ${esc(e.machine_name)}（${e.online ? "在线" : "离线"}）` : ""}
       ${e.blockers ? ` · 阻断：${e.blockers.map(esc).join("；")}` : ""}
       ${e.note ? ` · ${esc(e.note)}` : ""}
+      ${e.message ? ` · ${esc(e.message)}` : ""}
     </div>`).join("");
 }
 
@@ -562,9 +563,376 @@ function renderSession(s) {
   renderDrift(s);
   renderTimeline(s);
   renderRecords(s);
+  renderHashPicker(s);
+  renderHashHistory(s);
 }
 
-/* ---------------- 动作 ---------------- */
+async function refreshSession() {
+  if (!currentSession) return;
+  try {
+    const data = await api(`/api/sessions/${currentSession.id}`);
+    renderSession(data.session);
+  } catch (e) {
+    /* 轮询收尾时刷新会话失败不影响核对面板 */
+  }
+}
+
+/* ---------------- HashKV 跨成员核对 ---------------- */
+
+let hashSelection = new Set();
+let hashEndpointChoice = {};
+let hashRound = null;
+let hashPollTimer = null;
+let hashPollInFlight = false;
+let hashPickerSessionId = null;
+
+const HASH_STATUS_META = {
+  running: { text: "核对进行中", cls: "hash-banner-running" },
+  matched: { text: "已完成比较", cls: "" },
+  expired: { text: "时限到期 · 仍无法比较", cls: "hash-banner-expired" },
+  voided: { text: "本轮作废（所选成员已移除）", cls: "hash-banner-voided" },
+  cancelled: { text: "已手动停止", cls: "hash-banner-voided" },
+  failed: { text: "核对引擎异常", cls: "hash-banner-divergent" },
+};
+
+function hashShowError(message) {
+  const box = document.getElementById("hash-form-error");
+  if (!message) { box.hidden = true; box.textContent = ""; return; }
+  box.textContent = message;
+  box.hidden = false;
+}
+
+function hashJoinableMachines(s) {
+  return s.machines.filter((m) => m.runtime && m.runtime.joined && m.runtime.role !== "removed");
+}
+
+function renderHashPicker(s) {
+  const box = document.getElementById("hash-member-picker");
+  if (!box) return;
+  const joinable = hashJoinableMachines(s);
+
+  // 新会话：默认勾选配置顺序中前三台已加入成员（标准示例即三台旧投票成员）。
+  if (hashPickerSessionId !== s.id) {
+    hashPickerSessionId = s.id;
+    hashSelection = new Set(joinable.slice(0, 3).map((m) => m.id));
+    hashEndpointChoice = {};
+  }
+  // 已被确认移除/不再加入的成员从选择中剔除（服务端同时会作废进行中的轮次）。
+  for (const mid of Array.from(hashSelection)) {
+    if (!joinable.some((m) => m.id === mid)) hashSelection.delete(mid);
+  }
+
+  box.innerHTML = joinable.map((m) => {
+    const presets = (s.hash_presets && s.hash_presets[m.id]) || [];
+    const chosen = hashEndpointChoice[m.id] || (presets[0] && presets[0].id) || "sample";
+    hashEndpointChoice[m.id] = chosen;
+    const checked = hashSelection.has(m.id);
+    const opts = presets.map((p) =>
+      `<option value="${esc(p.id)}"${p.id === chosen ? " selected" : ""}>${esc(p.label)}</option>`).join("");
+    const roleCls = m.runtime.role === "learner" ? "learner"
+      : m.runtime.role === "voting" && m.kind === "new" ? "new-voter"
+      : m.runtime.role === "voting" ? "old-voter" : "";
+    return `
+      <div class="hash-member-row ${checked ? "selected" : ""}" data-mid="${esc(m.id)}">
+        <label class="hash-member-check">
+          <input type="checkbox" class="hash-member-checkbox" data-mid="${esc(m.id)}"${checked ? " checked" : ""} />
+          <span class="hash-member-name" title="${esc(m.name)}">${esc(m.name)}</span>
+          <span class="machine-chip ${roleCls} hash-role-chip"><span class="chip-role-tag">${esc(m.role_label)}</span></span>
+        </label>
+        <select class="hash-endpoint-select" data-mid="${esc(m.id)}" title="为该成员选择预设客户端地址">${opts}</select>
+      </div>`;
+  }).join("") || '<p class="empty-slot-hint">当前会话还没有已加入的成员：请先在路线中确认「加入新机为 learner」（旧成员初始即已加入）。</p>';
+
+  document.getElementById("hash-selected-count").textContent = String(hashSelection.size);
+  const startBtn = document.getElementById("btn-hash-start");
+  if (startBtn && !(hashRound && hashRound.status === "running")) {
+    startBtn.disabled = hashSelection.size < 2 || hashSelection.size > 3;
+    startBtn.textContent = hashRound ? "再次发起 HashKV 核对" : "开始 HashKV 核对";
+  }
+}
+
+function hashCountdown(r) {
+  if (r.status !== "running" || !r.deadline_at) return "";
+  const ms = new Date(r.deadline_at).getTime() - Date.now();
+  return ` · 剩余 ${Math.max(0, Math.ceil(ms / 1000))}s`;
+}
+
+function hashGateHtml(key, g) {
+  const icon = g.ok === true ? "✓" : g.ok === false ? "✗" : "…";
+  const cls = g.ok === true ? "ok" : g.ok === false ? "bad" : "pending";
+  return `<div class="hash-gate ${cls}" data-gate="${esc(key)}">
+    <span class="hash-gate-icon">${icon}</span>
+    <div class="hash-gate-body">
+      <div class="hash-gate-label">${esc(g.label)}</div>
+      <div class="hash-gate-detail">${esc(g.detail)}</div>
+    </div>
+  </div>`;
+}
+
+function hashIdCell(l) {
+  if (!l) return "—";
+  return `cluster <code>${esc(l.cluster_id_hex || l.cluster_id || "?")}</code><br/>
+          member <code>${esc(l.member_id_hex || l.member_id || "?")}</code>`;
+}
+
+function hashReportCell(ep) {
+  const l = ep.last;
+  if (l) {
+    return `<div>哈希修订 <b>${l.revision}</b> · 压缩修订 <b>${l.compact_revision}</b></div>
+            <div class="hash-hash-line">Hash <code>${esc(l.hash_hex || ("0x" + Number(l.hash).toString(16).padStart(8, "0")))}</code>
+            <span class="muted">(${l.hash})</span></div>`;
+  }
+  if (ep.last_error) {
+    return `<span class="hash-err-code">${esc(ep.last_error.code)}</span>
+            <div class="hash-err-msg">${esc(ep.last_error.message)}</div>`;
+  }
+  return '<span class="muted">等待回包…</span>';
+}
+
+function hashEndpointTableHtml(r) {
+  const rows = (r.endpoints || []).map((ep) => `
+    <tr class="hash-ep-row ${ep.status}">
+      <td><strong>${esc(ep.machine_name)}</strong><br/><span class="muted mono">${esc(ep.machine_id)}</span></td>
+      <td class="hash-url-cell"><code>${esc(ep.endpoint_url)}</code></td>
+      <td class="hash-id-cell">${hashIdCell(ep.last)}</td>
+      <td class="hash-report-cell">${hashReportCell(ep)}</td>
+      <td class="hash-time-cell">${ep.last_at ? fmtTime(ep.last_at) : "—"}<br/><span class="muted">${ep.attempts} 次调用</span></td>
+    </tr>`).join("");
+  return `<div class="table-wrap"><table class="data-table hash-table">
+    <thead><tr><th>成员</th><th>所选预设客户端地址</th><th>集群 / 成员 ID</th><th>最后回报：修订 · 压缩 · 摘要 / 错误</th><th>最近回报</th></tr></thead>
+    <tbody>${rows}</tbody></table></div>`;
+}
+
+function hashDigestTableHtml(result) {
+  const rows = result.digests.map((d) => `
+    <tr class="${result.hashes_equal ? "digest-same" : "digest-diff"}">
+      <td><strong>${esc(d.machine_name)}</strong><br/><span class="muted mono">${esc(d.machine_id)}</span></td>
+      <td><code>${esc(d.member_id_hex || d.member_id)}</code></td>
+      <td>${d.revision}</td>
+      <td>${d.compact_revision}</td>
+      <td class="hash-digest-value"><code>${esc(d.hash_hex)}</code> <span class="muted">(${d.hash})</span></td>
+    </tr>`).join("");
+  return `<div class="table-wrap"><table class="data-table hash-table hash-digest-table">
+    <thead><tr><th>成员</th><th>member_id</th><th>哈希修订</th><th>压缩修订</th><th>HashKV 摘要 hash（uint32）</th></tr></thead>
+    <tbody>${rows}</tbody></table></div>`;
+}
+
+function renderHashRound(r) {
+  hashRound = r;
+  const panel = document.getElementById("hash-round-panel");
+  if (!panel) return;
+
+  const startBtn = document.getElementById("btn-hash-start");
+  const cancelBtn = document.getElementById("btn-hash-cancel");
+  if (startBtn) {
+    startBtn.disabled = r.status === "running";
+    startBtn.textContent = r.status === "running" ? "核对进行中…" : "再次发起 HashKV 核对";
+  }
+  if (cancelBtn) cancelBtn.hidden = r.status !== "running";
+
+  let banner = "";
+  if (r.status === "running") {
+    banner = `<div class="hash-banner hash-banner-running">
+      <span class="hash-spinner" aria-hidden="true"></span>
+      <div class="hash-banner-body">
+        <strong>核对进行中</strong> · 第 ${r.tick} 轮探测${hashCountdown(r)}
+        <div class="hash-banner-msg">${esc(r.wait_message || "")}</div>
+      </div></div>`;
+  } else if (r.status === "matched" && r.result) {
+    const ok = r.result.conclusion === "consistent";
+    banner = `<div class="hash-banner ${ok ? "hash-banner-ok" : "hash-banner-divergent"}">
+      <div class="hash-banner-icon">${ok ? "✅" : "⚠️"}</div>
+      <div class="hash-banner-body">
+        <strong>${ok ? "核对通过：各成员摘要一致，未发现键值分歧" : "核对完成但摘要不一致：键值可能存在分歧"}</strong>
+        <div class="hash-banner-msg">
+          核对所用修订 <code>R=${r.result.revision}</code>（≥ 下限 ${r.min_revision}）·
+          压缩修订 <code>C=${r.result.compact_revision}</code> ·
+          集群 <code>${esc(r.result.cluster_id_hex || r.result.cluster_id)}</code> ·
+          第 ${r.result.tick} 轮命中${r.result.matched_at ? " · " + fmtTime(r.result.matched_at) : ""}
+        </div>
+        <div class="hash-banner-msg">${esc(r.result.conclusion_text)}</div>
+      </div></div>`;
+  } else if (r.status === "expired") {
+    banner = `<div class="hash-banner hash-banner-expired">
+      <div class="hash-banner-icon">⏳</div>
+      <div class="hash-banner-body"><strong>等待时限到期，仍无法完成可比核对</strong>
+        <div class="hash-banner-msg">${esc(r.wait_message || "")}</div></div></div>`;
+  } else if (r.status === "voided" && r.void) {
+    banner = `<div class="hash-banner hash-banner-voided">
+      <div class="hash-banner-icon">🚫</div>
+      <div class="hash-banner-body"><strong>本轮核对已作废</strong>
+        <div class="hash-banner-msg">${esc(r.wait_message || "")}</div>
+        <div class="hash-banner-msg muted">作废时间 ${fmtTime(r.void.at)}；轮次 ${esc(r.id)}；此后迟到回包不会改变本结论。</div>
+      </div></div>`;
+  } else if (r.status === "cancelled") {
+    banner = `<div class="hash-banner hash-banner-voided">
+      <div class="hash-banner-icon">⏹️</div>
+      <div class="hash-banner-body"><strong>本轮核对已手动停止</strong>
+        <div class="hash-banner-msg">${esc(r.wait_message || "")}</div></div></div>`;
+  } else {
+    banner = `<div class="hash-banner hash-banner-divergent">
+      <div class="hash-banner-icon">❗</div>
+      <div class="hash-banner-body"><strong>核对引擎异常</strong><div class="hash-banner-msg">${esc(r.error || r.wait_message || "未知错误")}</div></div></div>`;
+  }
+
+  const gates = Object.entries(r.checks || {}).map(([k, g]) => hashGateHtml(k, g)).join("");
+
+  let lastReportsHtml = "";
+  if (r.status === "expired" && (r.last_reports || []).length) {
+    lastReportsHtml = `<div class="hash-last-reports"><h4>各端点最后回报（修订或错误）</h4><ul>${
+      r.last_reports.map((it) => {
+        if (it.kind === "revision") {
+          return `<li><strong>${esc(it.machine_name)}</strong>：最后回报修订 <code>${it.revision}</code>，压缩 <code>${it.compact_revision}</code>，摘要 <code>${esc(it.hash_hex || "")}</code>（${esc(it.endpoint_url)}）</li>`;
+        }
+        if (it.kind === "error") {
+          return `<li><strong>${esc(it.machine_name)}</strong>：<span class="hash-err-code">${esc(it.code)}</span> — ${esc(it.message)}（${esc(it.endpoint_url)}）</li>`;
+        }
+        return `<li><strong>${esc(it.machine_name)}</strong>：${esc(it.message || "无回包")}（${esc(it.endpoint_url)}）</li>`;
+      }).join("")}</ul></div>`;
+  }
+
+  const resultHtml = r.result ? `
+    <div class="hash-result-box ${r.result.conclusion === "consistent" ? "consistent" : "divergent"}">
+      <h4>核对结果 · 所用修订与各成员摘要</h4>
+      ${hashDigestTableHtml(r.result)}
+    </div>` : "";
+
+  const eventsHtml = (r.events || []).length ? `
+    <details class="hash-events">
+      <summary>本轮事件轨迹（${r.events.length}）</summary>
+      <div class="hash-event-list">${r.events.map((e) =>
+        `<div class="hash-event ${esc(e.type)}"><span class="muted">${fmtTime(e.at)}</span> · <strong>${esc(e.type)}</strong> · ${esc(e.message)}</div>`).join("")}</div>
+    </details>` : "";
+
+  panel.innerHTML = `
+    ${banner}
+    <div class="hash-gates">${gates}</div>
+    ${resultHtml}
+    ${hashEndpointTableHtml(r)}
+    ${lastReportsHtml}
+    ${eventsHtml}`;
+}
+
+function renderHashHistory(s) {
+  const box = document.getElementById("hash-history-list");
+  if (!box) return;
+  const rounds = s.hash_rounds || [];
+  document.getElementById("hash-history-count").textContent = String(rounds.length);
+  box.innerHTML = rounds.map((r) => {
+    let tag = `<span class="status-pill ${r.status === "matched" ? (r.result && r.result.conclusion === "consistent" ? "done" : "failed") : r.status === "running" ? "superseded" : "superseded"}">${HASH_STATUS_META[r.status] ? HASH_STATUS_META[r.status].text : r.status}</span>`;
+    let extra = "";
+    if (r.status === "matched" && r.result) {
+      extra = ` · R=${r.result.revision} · ${r.result.conclusion === "consistent" ? "摘要一致" : "摘要分歧"}`;
+    } else if (r.status === "voided" && r.void) {
+      extra = ` · 移除 ${r.void.machine_name}`;
+    } else {
+      extra = ` · ${esc(r.wait_message || "")}`;
+    }
+    return `<button type="button" class="hash-history-item" data-act="hash-history" data-rid="${esc(r.id)}">
+      ${tag}<span class="hash-history-time">${fmtTime(r.created_at)}</span>
+      <span class="hash-history-text">${r.selections.map((x) => esc(x.machine_name)).join("、")} · 下限 ${r.min_revision} · ${r.deadline_seconds}s${extra}</span>
+    </button>`;
+  }).join("") || '<p class="empty-slot-hint">暂无核对轮次。</p>';
+}
+
+function stopHashPolling() {
+  if (hashPollTimer) { clearInterval(hashPollTimer); hashPollTimer = null; }
+  hashPollInFlight = false;
+}
+
+function startHashPolling() {
+  stopHashPolling();
+  hashPollTimer = setInterval(pollHashRound, 800);
+  pollHashRound();
+}
+
+async function pollHashRound() {
+  if (!hashRound || hashPollInFlight) return;
+  hashPollInFlight = true;
+  try {
+    const data = await api(`/api/hash-checks/${hashRound.id}`);
+    renderHashRound(data.round);
+    if (data.round.status !== "running") {
+      stopHashPolling();
+      refreshSession();
+    }
+  } catch (e) {
+    // 单次轮询失败保留面板，下个周期重试
+  } finally {
+    hashPollInFlight = false;
+  }
+}
+
+async function startHashRound() {
+  hashShowError("");
+  const mids = Array.from(hashSelection);
+  if (mids.length < 2 || mids.length > 3) {
+    hashShowError(`请选择 2–3 台已加入成员（当前 ${mids.length} 台）。`);
+    return;
+  }
+  const minRev = Number(document.getElementById("hash-min-rev").value);
+  const deadline = Number(document.getElementById("hash-deadline").value);
+  if (!Number.isInteger(minRev) || minRev < 0) {
+    hashShowError("最低修订号必须是 ≥ 0 的整数。");
+    return;
+  }
+  if (!Number.isInteger(deadline) || deadline < 1 || deadline > 600) {
+    hashShowError("等待时限必须是 1–600 秒的整数。");
+    return;
+  }
+  if (!currentSession) { hashShowError("请先生成换机方案创建会话。"); return; }
+
+  const selections = mids.map((mid) => ({
+    machine_id: mid,
+    endpoint_id: hashEndpointChoice[mid] || "sample",
+  }));
+  const btn = document.getElementById("btn-hash-start");
+  btn.disabled = true;
+  btn.textContent = "正在发起核对…";
+  try {
+    const data = await api(`/api/sessions/${currentSession.id}/hash-checks`, {
+      method: "POST",
+      body: JSON.stringify({ selections, min_revision: minRev, deadline_seconds: deadline }),
+    });
+    hashRound = data.round;
+    renderHashRound(hashRound);
+    startHashPolling();
+    document.getElementById("hash-round-panel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    toast(`HashKV 核对已开始（${mids.length} 台成员，时限 ${deadline}s）`, "success");
+  } catch (e) {
+    hashShowError(e.message);
+    toast(e.message, "error");
+    btn.disabled = false;
+    btn.textContent = "开始 HashKV 核对";
+  }
+}
+
+async function cancelHashRound() {
+  if (!hashRound) return;
+  try {
+    const data = await api(`/api/hash-checks/${hashRound.id}/cancel`, { method: "POST" });
+    renderHashRound(data.round);
+    stopHashPolling();
+    refreshSession();
+    toast("已停止本轮核对", "info");
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function loadHashRound(rid) {
+  try {
+    const data = await api(`/api/hash-checks/${encodeURIComponent(rid)}`);
+    hashRound = data.round;
+    renderHashRound(hashRound);
+    if (hashRound.status === "running") startHashPolling(); else stopHashPolling();
+    document.getElementById("hash-round-panel").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (e) {
+    toast(`载入历史轮次失败：${e.message}`, "error");
+  }
+}
+
+/* ---------------- 换机步骤动作 ---------------- */
 
 async function generatePlan() {
   const cfg = collectConfig();
@@ -711,6 +1079,27 @@ document.addEventListener("DOMContentLoaded", () => {
     const btn = e.target.closest("[data-act='event']");
     if (!btn) return;
     reportEvent(btn.dataset.mid, btn.dataset.type);
+  });
+
+  // HashKV 核对：成员勾选 / 预设地址选择 / 开始 / 停止 / 历史轮次
+  const hashPicker = document.getElementById("hash-member-picker");
+  hashPicker.addEventListener("change", (e) => {
+    const cb = e.target.closest(".hash-member-checkbox");
+    if (cb) {
+      const mid = cb.dataset.mid;
+      if (cb.checked) hashSelection.add(mid); else hashSelection.delete(mid);
+      if (currentSession) renderHashPicker(currentSession);
+      return;
+    }
+    const sel = e.target.closest(".hash-endpoint-select");
+    if (sel) hashEndpointChoice[sel.dataset.mid] = sel.value;
+  });
+  document.getElementById("hash-card").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-act]");
+    if (!btn) return;
+    if (btn.dataset.act === "hash-start") startHashRound();
+    else if (btn.dataset.act === "hash-cancel") cancelHashRound();
+    else if (btn.dataset.act === "hash-history") loadHashRound(btn.dataset.rid);
   });
 
   // 初始表单 + 示例

@@ -1,17 +1,47 @@
 services:
+  # 本地 HashKV 回包样例：模拟 etcd 3.6 HashKV（含追平/压缩错开/分歧等脚本场景）。
+  # 自带网页控制台 http://localhost:2379/ ，可在演练时切换场景、驱动收敛。
+  hashkv-sim:
+    build:
+      context: .
+      dockerfile: sim/Dockerfile
+    image: etcd-hashkv-sim:1.1.0
+    container_name: etcd-hashkv-sim
+    ports:
+      - "2379:2379"
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - SIM_HOST=0.0.0.0
+      - SIM_PORT=2379
+      # 初始场景：aligned（全部一致）；可在样例控制台或 /sim/control 随时切换。
+      # 设为 1 时 catchup_lag/compact_stagger 场景自带时间线自动收敛。
+      - SIM_SCENARIO=${SIM_SCENARIO:-aligned}
+      - SIM_AUTO=${SIM_AUTO:-1}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:2379/sim/health', timeout=3); sys.exit(0 if r.status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 3s
+      retries: 5
+
   etcd-replacement-assistant:
     build:
       context: .
       dockerfile: Dockerfile
-    image: etcd-replacement-assistant:1.0.0
+    image: etcd-replacement-assistant:1.1.0
     container_name: etcd-replacement-assistant
     ports:
       - "8000:8000"
     restart: unless-stopped
     environment:
       - TZ=Asia/Shanghai
-    # 应用无外部依赖、不连 etcd；会话仅存内存。
-    # 如需保留审计日志到宿主机，可挂载日志目录（当前版本日志在 API 响应中）。
+      # 工作台服务端通过 Compose 内部网络访问样例；预设地址按机器 id 路由。
+      - HASHKV_SIM_BASE=http://hashkv-sim:2379
+    depends_on:
+      hashkv-sim:
+        condition: service_healthy
+    # 应用会话与 HashKV 轮次仅存内存；单 worker + 多线程（见 Dockerfile）。
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3); sys.exit(0 if r.status == 200 else 1)"]
       interval: 10s

@@ -19,7 +19,7 @@
         </div>
         <div>
           <h1>etcd 成员换机助手</h1>
-          <p class="subtitle">Kubernetes 控制面 · 旧成员逐台替换 · 纯离线规划与逐步确认</p>
+          <p class="subtitle">Kubernetes 控制面 · 旧成员逐台替换 · HashKV 跨成员摘要核对 · 纯离线工作台</p>
         </div>
       </div>
       <div class="health" id="health-box">
@@ -186,6 +186,57 @@
         <div id="drift-list" class="drift-list"></div>
       </section>
 
+      <!-- HashKV 跨成员摘要核对 -->
+      <section class="card hash-card" id="hash-card">
+        <div class="card-head compact">
+          <div>
+            <h3>🔐 HashKV 跨成员摘要核对（etcd 3.6）</h3>
+            <p class="card-desc inline">
+              选择会话中<strong>已加入的 2–3 台成员</strong>，为每台选择一个预设客户端地址，
+              设置<strong>最低修订号</strong>与<strong>等待时限</strong>。服务端按 etcd 3.6
+              <code>HashKV</code> 契约持续取摘要：仅当回包来自<strong>同一集群的不同成员</strong>、
+              哈希修订相同且达到下限、<strong>压缩修订相同</strong>时才比较摘要并给出一致/分歧结论；
+              成员落后、修订被压缩或压缩错开时，在时限内自动改找可比修订。核对期间换机步骤照常确认；
+              结果出来前若确认移除任一所选成员，本轮立即作废，迟到回包不改判。
+            </p>
+          </div>
+        </div>
+
+        <div class="hash-form">
+          <div class="hash-picker-wrap">
+            <div class="hash-picker-head">
+              <span>选择核对成员（<span id="hash-selected-count">0</span>/3，至少 2 台）</span>
+              <span class="hash-picker-hint">仅列出会话中已加入（Learner / 投票）且未移除的成员</span>
+            </div>
+            <div id="hash-member-picker" class="hash-picker"></div>
+          </div>
+          <div class="hash-params">
+            <label class="hash-field">
+              <span>最低修订号</span>
+              <input type="number" id="hash-min-rev" min="0" step="1" value="100" inputmode="numeric" />
+            </label>
+            <label class="hash-field">
+              <span>等待时限（秒）</span>
+              <input type="number" id="hash-deadline" min="1" max="600" step="1" value="30" inputmode="numeric" />
+            </label>
+            <div class="hash-actions">
+              <button type="button" class="btn btn-primary btn-lg" id="btn-hash-start" data-act="hash-start">开始 HashKV 核对</button>
+              <button type="button" class="btn btn-warning-outline" id="btn-hash-cancel" data-act="hash-cancel" hidden>停止本轮</button>
+            </div>
+          </div>
+        </div>
+        <div class="form-error" id="hash-form-error" hidden></div>
+
+        <div id="hash-round-panel" class="hash-round-panel">
+          <p class="empty-slot-hint">尚未发起核对。选择成员与地址后点击「开始 HashKV 核对」；可在核对进行中继续确认上方/下方的换机步骤。</p>
+        </div>
+
+        <details class="archive-details" id="hash-history-details">
+          <summary>本会话历史核对轮次（<span id="hash-history-count">0</span>）</summary>
+          <div id="hash-history-list" class="hash-history-list"></div>
+        </details>
+      </section>
+
       <!-- 计划步骤 -->
       <section class="card">
         <div class="card-head compact">
@@ -215,8 +266,9 @@
 
     <footer class="footer">
       <p>
-        本助手为<strong>离线规划工具</strong>：不连接 etcd、不执行变更；生成的 etcdctl 命令为 Runbook，由值班员在集群上执行后回到页面确认实际结果。
-        数据仅保存在服务进程内存中。启动方式：<code>docker compose up --build</code>（或 <code>python run.py</code>）。
+        本助手的换机规划与逐步确认为<strong>离线 Runbook</strong>：不执行任何成员变更，生成的 etcdctl 命令由值班员在集群上执行后回页面确认。
+        新增的 <strong>HashKV 核对</strong>由服务端向所选预设客户端地址发起<strong>只读</strong> <code>HashKV</code> 请求（Compose 自带可脚本化的本地回包样例 <code>hashkv-sim</code>）。
+        会话与核对轮次仅保存在服务进程内存中。启动方式：<code>docker compose up --build</code>（工作台 :8000，样例控制台 :2379），或 <code>python run.py</code> + <code>python sim/hashkv_sim.py</code>。
       </p>
     </footer>
   </main>

@@ -1,11 +1,18 @@
 """etcd 换机助手 Flask 应用。
 
-只提供离线 Web 工作台与 JSON API：应用本身不连接 etcd，步骤中的 etcdctl 命令
-是给值班员执行的 Runbook；值班员在页面上逐步确认实际结果，服务端据此维护
-“实际成员关系 + 机位占位”的会话状态，并在失败/掉线时重新规划。
+两部分能力：
 
-会话保存在进程内存中（单 worker + 线程模式，见 docker-compose / Dockerfile），
-重启容器即清空；这对一次性离线换机会话是可接受的。
+1. 离线换机 Runbook 工作台：录入机架/机器配置，规划逐台替换步骤，值班员在页面
+   逐步确认实际结果，服务端维护“实际成员关系 + 机位占位”的会话状态，并在失败/
+   掉线时重新规划。规划与确认流程本身不执行任何 etcd 变更。
+2. HashKV 跨成员摘要核对（app.hashcheck / app.hashkv）：服务端按 etcd 3.6
+   HashKV 契约向值班员选定的预设客户端地址发起只读请求，在等待时限内搜索
+   “同集群、不同成员、同修订且达下限、压缩修订一致”的可比修订并比较摘要；
+   所选成员的移除步骤被确认时，进行中的轮次立即作废。离线演练使用
+   ``sim/hashkv_sim.py`` 本地回包样例（docker compose 中的 hashkv-sim 服务）。
+
+会话与核对轮次均保存在进程内存中（单 worker + 线程模式，见 docker-compose /
+Dockerfile），重启容器即清空；这对一次性离线换机会话是可接受的。
 """
 
 from __future__ import annotations
@@ -18,6 +25,7 @@ from typing import Any, Dict, Optional
 from flask import Flask, jsonify, render_template, request
 
 from . import planner as P
+from . import hashcheck as H
 
 # ---------------------------------------------------------------------------
 # 内存会话存储
@@ -25,6 +33,20 @@ from . import planner as P
 
 STORE: Dict[str, Dict[str, Any]] = {}
 STORE_LOCK = threading.RLock()
+
+# HashKV 核对轮次管理器（独立内存态；与 STORE 同样单 worker 假设）。
+HASH_MANAGER = H.HashRoundManager()
+
+
+def _hash_log_hook(session_id: str, entry: Dict[str, Any]) -> None:
+    """把 HashKV 轮次关键事件写入换机会话审计日志（加 STORE_LOCK）。"""
+    with STORE_LOCK:
+        sess = STORE.get(session_id)
+        if sess is not None:
+            _log(sess, entry)
+
+
+HASH_MANAGER.set_log_hook(_hash_log_hook)
 
 
 def _now() -> str:
@@ -210,6 +232,9 @@ def session_view(sess: Dict[str, Any]) -> Dict[str, Any]:
         "blockers": sess["blockers"],
         "plan_order": sess.get("plan_order", []),
         "plan_score": sess.get("plan_score"),
+        # HashKV 核对：每台机器的预设客户端地址 + 本会话最近核对轮次
+        "hash_presets": {m["id"]: H.endpoint_presets(m) for m in config["machines"]},
+        "hash_rounds": HASH_MANAGER.list_for_session(sess["id"]),
         "counts": {
             "total_machines": len(config["machines"]),
             "new_machines": sum(1 for m in config["machines"] if m["kind"] == "new"),
@@ -410,6 +435,20 @@ def create_app() -> Flask:
                         "note": note,
                     },
                 )
+                # 题目硬性规则：出结果前若已确认移除任一所选成员，
+                # 该会话下所有进行中的 HashKV 核对轮次立即作废；
+                # 后台循环会取消，在途/迟到回包不得改判。
+                if step["kind"] == "remove_old":
+                    HASH_MANAGER.void_member_rounds(
+                        sid,
+                        step["old_id"],
+                        {
+                            "step_id": step["id"],
+                            "title": step["title"],
+                            "machine_name": step.get("old_name") or step["old_id"],
+                            "at": _now(),
+                        },
+                    )
                 if not sess["steps"]:
                     sess["status"] = "completed"
                     _log(sess, {"type": "session_completed", "ts": _now()})
@@ -506,6 +545,34 @@ def create_app() -> Flask:
             _archive_upcoming(sess, "superseded", "值班员手动触发重新规划")
             _rebuild(sess, reason="manual_replan")
             return jsonify({"ok": True, "session": session_view(sess)})
+
+    # ---------- HashKV 跨成员摘要核对 ----------
+    @app.post("/api/sessions/<sid>/hash-checks")
+    def create_hash_check(sid: str):
+        body = request.get_json(silent=True)
+        with STORE_LOCK:
+            sess = STORE.get(sid)
+            if sess is None:
+                return _error("SESSION_NOT_FOUND", f"会话不存在：{sid}", 404)
+            try:
+                round_view = HASH_MANAGER.create_round(sess, body if body is not None else {})
+            except H.HashCheckError as exc:
+                return _error(exc.code, exc.message, exc.http_status, sess)
+            return jsonify({"ok": True, "round": round_view}), 201
+
+    @app.get("/api/hash-checks/<rid>")
+    def get_hash_check(rid: str):
+        round_view = HASH_MANAGER.get_view(rid)
+        if round_view is None:
+            return _error("HASH_ROUND_NOT_FOUND", f"核对轮次不存在或已随服务重启清空：{rid}", 404)
+        return jsonify({"ok": True, "round": round_view})
+
+    @app.post("/api/hash-checks/<rid>/cancel")
+    def cancel_hash_check(rid: str):
+        round_view = HASH_MANAGER.cancel(rid)
+        if round_view is None:
+            return _error("HASH_ROUND_NOT_FOUND", f"核对轮次不存在：{rid}", 404)
+        return jsonify({"ok": True, "round": round_view})
 
     # ---------- 健康检查 / 错误处理 ----------
     @app.errorhandler(P.ConfigError)
